@@ -31,6 +31,15 @@ struct llama_memory_params {
     bool no_alloc;
 };
 
+// add memory to a breakdown by buffer type
+// the memory of a meta buffer type is added to the buffer types of its simple devices
+// - add_buf:  the size of an allocated buffer
+// - add_ctx:  the size that the tensors of ctx take on buft, nothing is allocated
+// - add_size: a buffer of the given size, a meta buffer type allocates it on each simple device
+void llama_memory_breakdown_add_buf (std::map<ggml_backend_buffer_type_t, size_t> & mb, ggml_backend_buffer_t buf);
+void llama_memory_breakdown_add_ctx (std::map<ggml_backend_buffer_type_t, size_t> & mb, ggml_context * ctx, ggml_backend_buffer_type_t buft);
+void llama_memory_breakdown_add_size(std::map<ggml_backend_buffer_type_t, size_t> & mb, ggml_backend_buffer_type_t buft, size_t size);
+
 // the tensor contexts and backend buffers of a memory instance
 // with no_alloc, dummy buffers are attached instead of allocating the tensor data, so the memory use can still be measured
 struct llama_memory_bufs {

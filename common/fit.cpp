@@ -55,6 +55,32 @@ private:
     ggml_log_level min_level;
 };
 
+static bool common_devs_contain(const std::vector<ggml_backend_dev_t> & devs, ggml_backend_dev_t dev) {
+    for (ggml_backend_dev_t d : devs) {
+        if (d == dev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the devices that hold the memory of dev: the simple devices of a meta device, or dev itself
+static std::vector<ggml_backend_dev_t> common_dev_simple_devs(ggml_backend_dev_t dev) {
+    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+        return {dev};
+    }
+    std::vector<ggml_backend_dev_t> res;
+    const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
+    res.reserve(n_devs);
+    for (size_t i = 0; i < n_devs; i++) {
+        ggml_backend_dev_t simple_dev = ggml_backend_meta_dev_simple_dev(dev, i);
+        if (!common_devs_contain(res, simple_dev)) {
+            res.push_back(simple_dev); // a device can be listed more than once
+        }
+    }
+    return res;
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -99,8 +125,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         if (!dev) {
             continue;
         }
+        // the memory of a meta device is the sum over its simple devices
         for (size_t i = 0; i < nd; i++) {
-            if (dev == llama_model_get_device(model, i)) {
+            if (common_devs_contain(common_dev_simple_devs(llama_model_get_device(model, i)), dev)) {
                 ret[i].mb.model   += mb.model;
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
@@ -1007,9 +1034,12 @@ enum common_params_fit_status common_fit_params(
 std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
     const auto * model = llama_get_model(ctx);
 
+    // one row per device that holds memory
     std::vector<ggml_backend_dev_t> devices;
     for (int i = 0; i < llama_model_n_devices(model); i++) {
-        devices.push_back(llama_model_get_device(model, i));
+        for (ggml_backend_dev_t dev : common_dev_simple_devs(llama_model_get_device(model, i))) {
+            devices.push_back(dev);
+        }
     }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);

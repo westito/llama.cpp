@@ -204,13 +204,13 @@ static bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
     return dev != nullptr && dev->iface.get_name == ggml_backend_meta_device_iface.get_name;
 }
 
-static size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
+size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
     return meta_dev_ctx->simple_devs.size();
 }
 
-static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
+ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
     GGML_ASSERT(index < meta_dev_ctx->simple_devs.size());
@@ -479,6 +479,16 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_simple_buffer(ggml_backend
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) meta_buf->context;
     GGML_ASSERT(index < buf_ctx->bufs.size());
     return buf_ctx->bufs[index].get();
+}
+
+void ggml_backend_meta_buffer_get_sizes(ggml_backend_buffer_t meta_buf, size_t * sizes) {
+    // a zero-sized allocation returns a dummy buffer, which has no simple buffers
+    const bool   is_meta = ggml_backend_buffer_is_meta(meta_buf);
+    const size_t n_bufs  = ggml_backend_meta_buft_n_bufts(ggml_backend_buffer_get_type(meta_buf));
+    for (size_t i = 0; i < n_bufs; i++) {
+        ggml_backend_buffer_t simple_buf = is_meta ? ggml_backend_meta_buffer_simple_buffer(meta_buf, i) : nullptr;
+        sizes[i] = simple_buf ? ggml_backend_buffer_get_size(simple_buf) : 0;
+    }
 }
 
 static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index) {
@@ -1933,7 +1943,10 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
     return ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, buf_ctx, max_size);
 }
 
-static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n_tensors) {
+// create a meta buffer with the slices of the tensors, the simple buffers are not allocated
+// with_views: reserve room for the views that get created on the tensors of an allocated buffer
+static ggml_backend_buffer_t ggml_backend_meta_buffer_type_init_buffer_n(
+        ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n_tensors, bool with_views) {
     const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
 
     constexpr size_t compute_headroom = 16; // Maximum number of views per statically allocated tensor that can be created between evals.
@@ -1944,7 +1957,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         /*.no_alloc   =*/ true,
     };
     const ggml_init_params params_compute = {
-        /*.mem_size   =*/ std::max(compute_headroom * n_tensors, compute_headroom_min) * ggml_tensor_overhead(),
+        /*.mem_size   =*/ (with_views ? std::max(compute_headroom * n_tensors, compute_headroom_min) : 1) * ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -1962,6 +1975,15 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         ggml_backend_meta_buffer_init_tensor_impl(meta_buf_ctx->stc_static, t);
         t->data = (void *) 0x2000000000000000; // FIXME
     }
+    return meta_buf;
+}
+
+static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n_tensors) {
+    const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
+
+    ggml_backend_buffer_t meta_buf = ggml_backend_meta_buffer_type_init_buffer_n(buft, tensors, n_tensors, /* with_views */ true);
+    ggml_backend_meta_buffer_context * meta_buf_ctx = (ggml_backend_meta_buffer_context *) meta_buf->context;
+
     for (size_t i = 0; i < n_simple_bufts; i++) {
         ggml_context * ctx = meta_buf_ctx->stc_static.ctxs[i].get();
         ggml_backend_buffer_type_t simple_buft = ggml_backend_meta_buft_simple_buft(buft, i);
@@ -1987,6 +2009,50 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         meta_buf->size = std::max(meta_buf->size, ggml_backend_buffer_get_size(meta_buf_ctx->bufs[i].get()));
     }
     return meta_buf;
+}
+
+void ggml_backend_meta_buft_get_alloc_size_n(ggml_backend_buffer_type_t meta_buft, ggml_tensor ** tensors, int n_tensors, size_t * sizes) {
+    const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(meta_buft);
+
+    for (size_t i = 0; i < n_simple_bufts; i++) {
+        sizes[i] = 0;
+    }
+    if (n_tensors == 0) {
+        return;
+    }
+
+    // the slices are created in a scratch meta buffer that the tensors are attached to
+    // their buffer and data are put back however this function is left, the split state callback may throw
+    struct scratch_guard {
+        ggml_tensor **                     tensors;
+        std::vector<ggml_backend_buffer_t> tensor_bufs;
+        std::vector<void *>                tensor_data;
+        ggml_backend_buffer_t              buf = nullptr;
+
+        ~scratch_guard() {
+            for (size_t i = 0; i < tensor_bufs.size(); i++) {
+                tensors[i]->buffer = tensor_bufs[i];
+                tensors[i]->data   = tensor_data[i];
+            }
+            ggml_backend_buffer_free(buf);
+        }
+    };
+    scratch_guard scratch;
+    scratch.tensors = tensors;
+    scratch.tensor_bufs.reserve(n_tensors);
+    scratch.tensor_data.reserve(n_tensors);
+    for (int i = 0; i < n_tensors; i++) {
+        scratch.tensor_bufs.push_back(tensors[i]->buffer);
+        scratch.tensor_data.push_back(tensors[i]->data);
+    }
+
+    scratch.buf = ggml_backend_meta_buffer_type_init_buffer_n(meta_buft, tensors, n_tensors, /* with_views */ false);
+    ggml_backend_meta_buffer_context * meta_buf_ctx = (ggml_backend_meta_buffer_context *) scratch.buf->context;
+
+    for (size_t i = 0; i < n_simple_bufts; i++) {
+        sizes[i] = ggml_backend_alloc_ctx_tensors_from_buft_size(
+            meta_buf_ctx->stc_static.ctxs[i].get(), ggml_backend_meta_buft_simple_buft(meta_buft, i));
+    }
 }
 
 //

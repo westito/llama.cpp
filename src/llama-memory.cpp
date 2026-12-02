@@ -67,6 +67,67 @@ bool llama_memory_status_is_fail(llama_memory_status status) {
 }
 
 //
+// memory breakdown
+//
+
+// the buffer types of the simple devices of a meta buffer type, empty for the other buffer types
+static std::vector<ggml_backend_buffer_type_t> llama_meta_simple_bufts(ggml_backend_buffer_type_t buft) {
+    std::vector<ggml_backend_buffer_type_t> res;
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+        return res;
+    }
+    const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
+    res.reserve(n_devs);
+    for (size_t i = 0; i < n_devs; i++) {
+        res.push_back(ggml_backend_dev_buffer_type(ggml_backend_meta_dev_simple_dev(dev, i)));
+    }
+    return res;
+}
+
+void llama_memory_breakdown_add_buf(std::map<ggml_backend_buffer_type_t, size_t> & mb, ggml_backend_buffer_t buf) {
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    const std::vector<ggml_backend_buffer_type_t> simple_bufts = llama_meta_simple_bufts(buft);
+    if (simple_bufts.empty()) {
+        mb[buft] += ggml_backend_buffer_get_size(buf);
+        return;
+    }
+    std::vector<size_t> sizes(simple_bufts.size());
+    ggml_backend_meta_buffer_get_sizes(buf, sizes.data());
+    for (size_t i = 0; i < simple_bufts.size(); i++) {
+        mb[simple_bufts[i]] += sizes[i];
+    }
+}
+
+void llama_memory_breakdown_add_ctx(std::map<ggml_backend_buffer_type_t, size_t> & mb, ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+    const std::vector<ggml_backend_buffer_type_t> simple_bufts = llama_meta_simple_bufts(buft);
+    if (simple_bufts.empty()) {
+        mb[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
+        return;
+    }
+    std::vector<ggml_tensor *> tensors;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        tensors.push_back(t);
+    }
+    std::vector<size_t> sizes(simple_bufts.size());
+    ggml_backend_meta_buft_get_alloc_size_n(buft, tensors.data(), (int) tensors.size(), sizes.data());
+    for (size_t i = 0; i < simple_bufts.size(); i++) {
+        mb[simple_bufts[i]] += sizes[i];
+    }
+}
+
+void llama_memory_breakdown_add_size(std::map<ggml_backend_buffer_type_t, size_t> & mb, ggml_backend_buffer_type_t buft, size_t size) {
+    const std::vector<ggml_backend_buffer_type_t> simple_bufts = llama_meta_simple_bufts(buft);
+    if (simple_bufts.empty()) {
+        mb[buft] += size;
+        return;
+    }
+    for (ggml_backend_buffer_type_t simple_buft : simple_bufts) {
+        mb[simple_buft] += size;
+    }
+}
+
+//
 // llama_memory_bufs
 //
 
@@ -100,13 +161,11 @@ ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_back
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_bufs::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, buf] : bufs) {
-        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
-
         if (no_alloc) {
             GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
-            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+            llama_memory_breakdown_add_ctx(ret, ctx.get(), ggml_backend_buffer_get_type(buf.get()));
         } else {
-            ret[buft] += ggml_backend_buffer_get_size(buf.get());
+            llama_memory_breakdown_add_buf(ret, buf.get());
         }
     }
     return ret;

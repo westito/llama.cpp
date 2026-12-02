@@ -69,7 +69,7 @@ struct common_memory_reports {
     std::vector<common_memory_breakdown_row> info_min; // breakdown at n_ctx_min
 };
 
-// rows of common_memory_breakdown_print: model devices first, then host
+// rows of common_memory_breakdown_print: model devices first (the simple devices of a meta device), then host
 std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const llama_context * ctx);
 
 // load model + context with no_alloc and return the memory breakdown, params are used as-is

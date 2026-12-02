@@ -970,10 +970,12 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
+        const bool no_alloc = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
+    model_params.no_alloc = no_alloc;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);
     model_params.devices = devs_copy.data();
@@ -994,8 +996,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0,
+        const bool no_alloc = false) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, no_alloc);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1089,6 +1092,52 @@ static int32_t get_logits_mixed(
         }
     }
     return 0;
+}
+
+static bool memory_breakdown_has_meta_buft(const llama_memory_breakdown & mb) {
+    for (const auto & buft_data : mb) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft_data.first);
+        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+            LOG_ERR("%s: memory is listed under the meta buffer type %s\n", __func__, ggml_backend_buft_name(buft_data.first));
+            return true;
+        }
+    }
+    return false;
+}
+
+// with tensor split, the memory is listed under the buffer types of the simple devices
+// the sizes simulated with no_alloc must match the allocated ones
+static bool check_memory_breakdown_meta(
+        const std::vector<ggml_backend_dev_t> & devs, const llama_context * lctx, const llama_context * lctx_no_alloc) {
+    const llama_memory_breakdown mb          = llama_get_memory_breakdown(lctx);
+    const llama_memory_breakdown mb_no_alloc = llama_get_memory_breakdown(lctx_no_alloc);
+
+    if (memory_breakdown_has_meta_buft(mb) || memory_breakdown_has_meta_buft(mb_no_alloc)) {
+        return false;
+    }
+
+    for (ggml_backend_dev_t dev : devs) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+        const auto it          = mb.find(buft);
+        const auto it_no_alloc = mb_no_alloc.find(buft);
+        if (it == mb.end() || it_no_alloc == mb_no_alloc.end() || it->second.model == 0) {
+            LOG_ERR("%s: no model memory is listed for %s\n", __func__, ggml_backend_buft_name(buft));
+            return false;
+        }
+        if (it->second.model != it_no_alloc->second.model || it->second.context != it_no_alloc->second.context) {
+            LOG_ERR("%s: %s: allocated (model = %zu, context = %zu) != simulated (model = %zu, context = %zu)\n",
+                __func__, ggml_backend_buft_name(buft),
+                it->second.model, it->second.context, it_no_alloc->second.model, it_no_alloc->second.context);
+            return false;
+        }
+        // the compute buffer of a meta backend has the same size on every device
+        if (it->second.compute == 0 || it_no_alloc->second.compute == 0) {
+            LOG_ERR("%s: no compute memory is listed for %s\n", __func__, ggml_backend_buft_name(buft));
+            return false;
+        }
+    }
+
+    return true;
 }
 
 static bool check_causal_attn_toggle(
@@ -1627,6 +1676,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 status_nmse = "\033[1;31mFAIL\033[0m (toggle)";
                             }
                             test_ok = false;
+                        }
+
+                        if (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                            auto model_and_ctx_no_alloc = get_model_and_ctx(
+                                gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, true);
+                            if (!check_memory_breakdown_meta(dc.devs, model_and_ctx_dev.second.get(), model_and_ctx_no_alloc.second.get())) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (memory)";
+                                }
+                                test_ok = false;
+                            }
                         }
 
                         // the k-pool layout is updated in place when drafts are rejected

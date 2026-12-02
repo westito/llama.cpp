@@ -454,6 +454,17 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // the simple devices of a meta device
+    GGML_API size_t             ggml_backend_meta_dev_n_devs    (ggml_backend_dev_t meta_dev);
+    GGML_API ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index);
+
+    // memory per simple device, sizes must hold ggml_backend_meta_dev_n_devs elements
+    // - get_sizes:        the memory that a buffer of a meta buffer type holds
+    // - get_alloc_size_n: the memory that ggml_backend_buft_alloc_buffer_n would allocate for the tensors
+    //                     the tensors are attached to a scratch buffer during the call, so they must not be in use by another thread
+    GGML_API void ggml_backend_meta_buffer_get_sizes     (ggml_backend_buffer_t meta_buf, size_t * sizes);
+    GGML_API void ggml_backend_meta_buft_get_alloc_size_n(ggml_backend_buffer_type_t meta_buft, struct ggml_tensor ** tensors, int n_tensors, size_t * sizes);
+
     //
     // Utils
     //

@@ -384,6 +384,119 @@ def test_router_memory_margin_evicts_lru():
     assert _get_model_status(MODEL_B) == "unloaded"
 
 
+MODEL_TENSOR = "model-split-mode-tensor"
+
+
+def _start_router_with_tensor_split_model(preset_path: str, margin: int) -> None:
+    """a router that also has MODEL_A as a preset loaded with --split-mode tensor"""
+    global server
+    with open(preset_path, "w") as f:
+        f.write(
+            f"[{MODEL_TENSOR}]\n"
+            f"hf-repo = {MODEL_A}\n"
+            "split-mode = tensor\n"
+        )
+    server = ServerPreset.router()
+    server.models_max = 4
+    server.models_memory_margin = margin
+    server.models_preset = preset_path
+    server.start()
+
+
+def _wait_for_memory_measurements(timeout: int = 300) -> None:
+    """a measure child holds device memory while it runs, so wait until none is left"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        res = server.make_request("GET", "/models")
+        assert res.status_code == 200
+        if all(item["memory"]["status"] in ("measured", "failed") for item in res.body["data"]):
+            return
+        time.sleep(0.5)
+    raise AssertionError("timed out waiting for the memory measurements")
+
+
+def _get_device_memory(mem: dict) -> dict[str, dict]:
+    return {d["name"]: d for d in mem["devices"] if d["kind"] == "device" and d["total"] > 0}
+
+
+def _get_device_memory_size(d: dict) -> int:
+    return d["model"] + d["context"] + d["compute"]
+
+
+def test_router_memory_margin_split_mode_tensor():
+    """a model loaded with --split-mode tensor is accounted on the devices it is split across, and unloaded like any other"""
+    preset_path = os.path.join(TMP_DIR, "test_split_mode_tensor.ini")
+    try:
+        _start_router_with_tensor_split_model(preset_path, 1 << 30)  # MiB, larger than any device
+
+        mem = _wait_for_memory_status(MODEL_C, {"measured", "failed"})
+        assert mem["status"] == "measured"
+        if not _get_device_memory(mem["min"]):
+            pytest.skip("no GPU device, --split-mode tensor does not apply")  # ty: ignore[too-many-positional-arguments]
+        mem = _wait_for_memory_status(MODEL_TENSOR, {"measured", "failed"})
+        assert mem["status"] == "measured"
+
+        # nothing else is loaded, so the model is loaded although it does not fit the margin
+        _load_model_and_wait(MODEL_TENSOR, timeout=120)
+        need = _get_device_memory(mem["min"])
+        held = _get_device_memory(_get_model_memory(MODEL_TENSOR)["effective"])
+        assert len(held) > 0
+        assert sorted(held) == sorted(need)
+        for name, d in held.items():
+            assert not name.startswith("Meta(")
+            assert d["model"] > 0
+            # the measurement allocates nothing, but it has to match what the instance holds
+            assert (d["model"], d["context"]) == (need[name]["model"], need[name]["context"])
+
+        _load_model_and_wait(MODEL_C, timeout=120)
+        assert _get_model_status(MODEL_C) == "loaded"
+        assert _get_model_status(MODEL_TENSOR) == "unloaded"
+    finally:
+        os.remove(preset_path)
+
+
+def test_router_memory_margin_evicts_split_mode_tensor():
+    """a model that fits on every device only without the tensor-split instance unloads it"""
+    MiB = 1024 * 1024
+    preset_path = os.path.join(TMP_DIR, "test_split_mode_tensor_evict.ini")
+    try:
+        # first run: what does the tensor-split instance hold on each device?
+        _start_router_with_tensor_split_model(preset_path, 1)
+        _wait_for_memory_measurements()
+        mem = _get_model_memory(MODEL_C)
+        assert mem["status"] == "measured"
+        need = _get_device_memory(mem["min"])
+        if not need:
+            pytest.skip("no GPU device, --split-mode tensor does not apply")  # ty: ignore[too-many-positional-arguments]
+
+        _load_model_and_wait(MODEL_TENSOR, timeout=120)
+        held = _get_device_memory(_get_model_memory(MODEL_TENSOR)["effective"])
+        assert not any(name.startswith("Meta(") for name in held)
+        if not set(need) <= set(held):
+            pytest.skip("the two models are not on the same devices")  # ty: ignore[too-many-positional-arguments]
+        held_min = min(_get_device_memory_size(held[name]) for name in need)
+        if held_min <= 2 * MiB:
+            pytest.skip("the tensor-split instance holds too little memory to tell")  # ty: ignore[too-many-positional-arguments]
+
+        # what the router sees as available on a device without the instance: total - external, see calibrate()
+        available = {name: min(held[name]["total"], held[name]["free"] + _get_device_memory_size(held[name])) for name in need}
+        # with this margin MODEL_C fits on every device, unless half of what the instance holds there is counted
+        margin = min(available[name] - _get_device_memory_size(need[name]) for name in need) - held_min // 2
+        if margin < MiB:
+            pytest.skip("not enough free device memory")  # ty: ignore[too-many-positional-arguments]
+        server.stop()
+
+        # second run, the other users of the devices must hold the same memory as in the first one
+        _start_router_with_tensor_split_model(preset_path, margin // MiB)
+        _wait_for_memory_measurements()
+        _load_model_and_wait(MODEL_TENSOR, timeout=120)
+        _load_model_and_wait(MODEL_C, timeout=120)
+        assert _get_model_status(MODEL_C) == "loaded"
+        assert _get_model_status(MODEL_TENSOR) == "unloaded"
+    finally:
+        os.remove(preset_path)
+
+
 def test_router_no_models_autoload():
     global server
     server.no_models_autoload = True
